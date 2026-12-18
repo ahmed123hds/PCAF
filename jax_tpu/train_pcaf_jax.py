@@ -589,6 +589,8 @@ def pcaf_forward_full_ar_target_log_probs(
             _, chunk_idx = lax.top_k(chunk_scores, top_k)
             semantic_idx_chunks.append(chunk_idx)
         semantic_top_idx = jnp.concatenate(semantic_idx_chunks, axis=1)
+        # Top-k pads early queries with masked records. Record i stores token i+1.
+        semantic_valid = semantic_top_idx < pos[None, :, None]
         semantic_route_scores = selected_semantic_scores(sem, semantic_top_idx)
 
     if routing_mode in {"token_hash", "hybrid_semantic_hash"}:
@@ -617,13 +619,11 @@ def pcaf_forward_full_ar_target_log_probs(
 
     if routing_mode == "semantic_hash":
         top_idx = semantic_top_idx
-        valid = jnp.ones_like(top_idx, dtype=jnp.bool_)
+        valid = semantic_valid
         candidate_route_scores = semantic_route_scores
     elif routing_mode == "hybrid_semantic_hash":
         top_idx = jnp.concatenate([token_top_idx, semantic_top_idx], axis=2)
-        valid = jnp.concatenate(
-            [token_valid, jnp.ones_like(semantic_top_idx, dtype=jnp.bool_)], axis=2
-        )
+        valid = jnp.concatenate([token_valid, semantic_valid], axis=2)
         token_route_scores = selected_semantic_scores(sem, token_top_idx)
         candidate_route_scores = jnp.concatenate(
             [token_route_scores, semantic_route_scores], axis=2
@@ -659,12 +659,12 @@ def pcaf_forward_full_ar_target_log_probs(
     else:
         gate = jnp.full((bsz, seq_len), fixed_cache_weight, dtype=jnp.float32)
     has_cache = jnp.any(valid, axis=2)
-    gate = gate * has_cache.astype(jnp.float32)
     gate = jnp.clip(gate, 1.0e-5, 1.0 - 1.0e-5)
 
     target_param_probs = jnp.exp(target_param_log_probs)
     target_mix_probs = (1.0 - gate) * target_param_probs + gate * target_cache_probs
-    return jnp.log(jnp.maximum(target_mix_probs, 1.0e-8)), acc
+    mix_log_probs = jnp.log(jnp.maximum(target_mix_probs, 1.0e-8))
+    return jnp.where(has_cache, mix_log_probs, target_param_log_probs), acc
 
 
 def attention_mask(seq_len: int, *, attention_mode: str, window_size: int, global_tokens: int):
