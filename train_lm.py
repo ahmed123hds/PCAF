@@ -528,6 +528,8 @@ def pcaf_context_full_ar_target_log_probs(
             _, ch_idx = ch_scores.topk(k, dim=2)
             sem_idx_chunks.append(ch_idx)
         semantic_idx = torch.cat(sem_idx_chunks, dim=1)
+        # Top-k pads early queries with masked records. Record i stores token i+1.
+        semantic_valid = semantic_idx < pos[None, :, None]
         semantic_route_scores = selected_semantic_scores(semantic_probs, semantic_idx)
 
     if model.candidate_mode in {"hash", "triton_hash", "oracle", "full", "hybrid_semantic_hash"}:
@@ -569,12 +571,12 @@ def pcaf_context_full_ar_target_log_probs(
 
     if model.candidate_mode == "semantic_hash":
         candidate_idx = semantic_idx
-        valid = torch.ones_like(candidate_idx, dtype=torch.bool)
+        valid = semantic_valid
         candidate_route_scores = semantic_route_scores
     elif model.candidate_mode == "hybrid_semantic_hash":
         token_route_scores = selected_semantic_scores(semantic_probs, token_idx)
         candidate_idx = torch.cat([token_idx, semantic_idx], dim=2)
-        valid = torch.cat([token_valid, torch.ones_like(semantic_idx, dtype=torch.bool)], dim=2)
+        valid = torch.cat([token_valid, semantic_valid], dim=2)
         candidate_route_scores = torch.cat([token_route_scores, semantic_route_scores], dim=2)
     else:
         candidate_idx = token_idx
@@ -605,11 +607,12 @@ def pcaf_context_full_ar_target_log_probs(
     else:
         gate = torch.full_like(target_cache_probs, model.fixed_cache_weight)
     has_cache = valid.any(dim=2)
-    gate = (gate * has_cache.float()).clamp(1.0e-5, 1.0 - 1.0e-5)
+    gate = gate.clamp(1.0e-5, 1.0 - 1.0e-5)
     target_mix_probs = (
         (1.0 - gate) * target_param_log_probs.exp() + gate * target_cache_probs
     )
-    return torch.log(target_mix_probs.clamp_min(1.0e-8)), acc
+    mix_log_probs = torch.log(target_mix_probs.clamp_min(1.0e-8))
+    return torch.where(has_cache, mix_log_probs, target_param_log_probs), acc
 
 
 def full_ar_loss_and_acc(
